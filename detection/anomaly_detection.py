@@ -1,33 +1,28 @@
 """
 anomaly_detection.py
 ====================
-Purpose
-    Turn HMM probabilities into decisions.
+Rôle
+    Transformer les probabilités du HMM en décisions.
 
-    The HMM is a model of NORMAL traffic. For every connection o_t we compute
-    the Forward-algorithm score
+    Le HMM est un modèle du trafic NORMAL. Pour chaque connexion o_t :
 
-        s_t = log P(o_t | o_1, ..., o_{t-1}, lambda)
+        log-vraisemblance   s_t = log P(o_t | o_1, ..., o_{t-1}, λ)   (Forward)
+        score d'anomalie    a_t = -s_t      (plus il est grand, plus c'est rare)
 
-    i.e. how probable the new observation is given everything seen before in
-    its sequence. Rare (low-probability) connections are suspicious.
+    Les seuils sont des quantiles du score d'anomalie sur le trafic NORMAL de
+    validation (jamais utilisé pour l'apprentissage) :
+        a_t > quantile 0,99  -> Anomalie
+        a_t > quantile 0,95  -> Suspect
+        sinon                -> Normal
+    Par construction, environ 5 % du trafic réellement normal est signalé :
+    c'est le taux de fausses alertes attendu, réglable dans l'interface.
 
-    Thresholds are percentiles of s_t on held-out NORMAL validation traffic:
-        s_t <  tau_anomalous  (1st percentile)  -> Anomalous
-        s_t <  tau_suspicious (5th percentile)  -> Suspicious
-        otherwise                                -> Normal
-    By construction, about 5% of genuinely normal connections are flagged
-    (expected false-positive rate), and the user can tune both percentiles.
+    Au niveau séquence : une séquence est inhabituelle si sa log-vraisemblance
+    moyenne (1/T) log P(O | λ) est sous le 5e percentile des séquences normales.
 
-    At the sequence level, the average score of a sequence
-    (1/T) log P(O | lambda) is compared with the same percentile on validation
-    sequences to flag unusual sequences.
-
-Connections to other files
-    * models/hmm_model.py         -> forward_log, viterbi
-    * preprocessing/...           -> TrafficPreprocessor (inside the bundle)
-    * train.py                    -> calibrate_thresholds, evaluate
-    * app.py / visualization/...  -> analyze_traffic results table
+Liens
+    * models/hmm_model.py -> forward_log, viterbi
+    * train.py, app.py    -> analyze_traffic, apply_thresholds, evaluate
 """
 from __future__ import annotations
 
@@ -39,96 +34,102 @@ from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
 from models.hmm_model import forward_log, viterbi
 from preprocessing.data_preprocessing import make_lengths
 
-LEVELS = ["Normal", "Suspicious", "Anomalous"]
+LEVELS = ["Normal", "Suspect", "Anomalie"]
 
 
 def calibrate_thresholds(val_scores: np.ndarray, val_seq_scores: np.ndarray,
-                         suspicious_pct: float = 5.0, anomalous_pct: float = 1.0) -> dict:
-    """Percentile thresholds computed on normal validation traffic only."""
+                         q_suspect: float = 0.95, q_anomaly: float = 0.99) -> dict:
+    """Seuils sur le score d'anomalie (= -log-vraisemblance) du trafic normal de validation."""
+    anomaly = -np.asarray(val_scores)
     return {
-        "suspicious_pct": suspicious_pct,
-        "anomalous_pct": anomalous_pct,
-        "suspicious": float(np.percentile(val_scores, suspicious_pct)),
-        "anomalous": float(np.percentile(val_scores, anomalous_pct)),
-        "sequence": float(np.percentile(val_seq_scores, suspicious_pct)),
+        "q_suspect": q_suspect,
+        "q_anomaly": q_anomaly,
+        "suspect": float(np.quantile(anomaly, q_suspect)),
+        "anomaly": float(np.quantile(anomaly, q_anomaly)),
+        "sequence": float(np.quantile(-np.asarray(val_seq_scores), 0.95)),
     }
 
 
-def thresholds_from_bundle(bundle: dict, suspicious_pct: float, anomalous_pct: float) -> dict:
-    """Re-compute thresholds for user-chosen percentiles (sidebar sliders)."""
-    return calibrate_thresholds(bundle["val_scores"], bundle["val_seq_scores"],
-                                suspicious_pct, anomalous_pct)
+def thresholds_from_bundle(bundle: dict, q_suspect: float, q_anomaly: float) -> dict:
+    return calibrate_thresholds(bundle["val_scores"], bundle["val_seq_scores"], q_suspect, q_anomaly)
 
 
-def classify(scores: np.ndarray, thresholds: dict) -> np.ndarray:
-    levels = np.full(len(scores), "Normal", dtype=object)
-    levels[scores < thresholds["suspicious"]] = "Suspicious"
-    levels[scores < thresholds["anomalous"]] = "Anomalous"
+def classify(anomaly_score: np.ndarray, thresholds: dict) -> np.ndarray:
+    levels = np.full(len(anomaly_score), "Normal", dtype=object)
+    levels[anomaly_score > thresholds["suspect"]] = "Suspect"
+    levels[anomaly_score > thresholds["anomaly"]] = "Anomalie"
     return levels
 
 
-def analyze_traffic(bundle: dict, df: pd.DataFrame, thresholds: dict | None = None) -> pd.DataFrame:
-    """Score and classify every connection of `df` (kept in its row order).
+def apply_thresholds(results: pd.DataFrame, thresholds: dict) -> pd.DataFrame:
+    """Reclasse des résultats déjà calculés avec de nouveaux seuils (sans réentraîner)."""
+    out = results.copy()
+    out["level"] = classify(out["anomaly_score"].values, thresholds)
+    out["unusual_sequence"] = -out["sequence_score"] > thresholds["sequence"]
+    return out
 
-    Returns one row per connection with:
-      score            log P(o_t | o_<t)   (Forward algorithm)
-      hidden_state     Viterbi state       (model's estimate, NOT a label)
-      state_confidence P(q_t = state | o_1..o_t)
+
+def analyze_traffic(bundle: dict, df: pd.DataFrame, thresholds: dict | None = None) -> pd.DataFrame:
+    """Score et classe chaque connexion de `df` (dans l'ordre des lignes).
+
+    Colonnes produites :
+      log_likelihood   log P(o_t | o_<t)       (algorithme Forward)
+      anomaly_score    -log_likelihood
+      hidden_state     état de Viterbi         (estimation du modèle, PAS un label)
+      state_confidence P(q_t = état | o_1..o_t)
       sequence_id / sequence_score / unusual_sequence
-      level            Normal / Suspicious / Anomalous
-    plus the ground-truth columns if the dataset has labels.
+      level            Normal / Suspect / Anomalie
+    + les colonnes de vérité terrain si le dataset en possède.
     """
-    thresholds = thresholds or bundle["thresholds"]
     model, prep = bundle["model"], bundle["preprocessor"]
     X = prep.transform(df)
     lengths = make_lengths(len(X), bundle["seq_len"])
-
     cond, filtered, seq_ll = forward_log(model, X, lengths)
     states, _ = viterbi(model, X, lengths)
 
-    seq_id = np.repeat(np.arange(len(lengths)), lengths)
-    seq_score = np.repeat(seq_ll / lengths, lengths)
-
     out = pd.DataFrame({
         "position": np.arange(len(df)),
-        "score": cond,
+        "log_likelihood": cond,
+        "anomaly_score": -cond,
         "hidden_state": states,
         "state_confidence": filtered[np.arange(len(X)), states],
-        "sequence_id": seq_id,
-        "sequence_score": seq_score,
-        "unusual_sequence": seq_score < thresholds["sequence"],
-        "level": classify(cond, thresholds),
+        "sequence_id": np.repeat(np.arange(len(lengths)), lengths),
+        "sequence_score": np.repeat(seq_ll / lengths, lengths),
     }, index=df.index)
-    keep = [c for c in ["protocol_type", "service", "flag", "duration", "src_bytes",
-                        "dst_bytes", "count", "label", "attack_category", "is_attack"]
-            if c in df.columns]
-    return pd.concat([df[keep], out], axis=1)
+    keep = [c for c in ["label", "attack_category", "is_attack"] + prep.numeric_features[:6]
+            + prep.categorical_features if c in df.columns]
+    out = pd.concat([out, df[list(dict.fromkeys(keep))]], axis=1)
+    return apply_thresholds(out, thresholds or bundle["thresholds"])
 
 
 def sequence_table(results: pd.DataFrame) -> pd.DataFrame:
-    """One row per sequence: average score and share of flagged connections."""
-    agg = {"sequence_score": "first", "unusual_sequence": "first",
-           "level": lambda s: (s != "Normal").mean(), "position": ["min", "max"]}
+    """Une ligne par séquence : log-vraisemblance moyenne et part signalée."""
+    g = results.groupby("sequence_id")
+    t = pd.DataFrame({
+        "premiere_connexion": g["position"].min(),
+        "derniere_connexion": g["position"].max(),
+        "loglik_moyenne": g["sequence_score"].first(),
+        "inhabituelle": g["unusual_sequence"].first(),
+        "part_signalee": g["level"].apply(lambda s: (s != "Normal").mean()),
+    })
     if "is_attack" in results:
-        agg["is_attack"] = "mean"
-    t = results.groupby("sequence_id").agg(agg)
-    t.columns = ["avg_loglik", "unusual", "flagged_share", "first_record", "last_record"] + \
-                (["true_attack_share"] if "is_attack" in results else [])
+        t["part_attaques_reelles"] = g["is_attack"].mean()
     return t.reset_index()
 
 
 def evaluate(results: pd.DataFrame) -> dict | None:
-    """Compare HMM decisions with dataset labels (only if labels exist).
+    """Compare les décisions du HMM aux labels du dataset (si disponibles).
 
-    Binary view: prediction "attack" = Suspicious or Anomalous.
-    ROC-AUC uses -score as a continuous anomaly score (threshold-free).
+    Vue binaire : « attaque prédite » = Suspect ou Anomalie.
+    ROC-AUC : utilise le score d'anomalie continu (indépendant des seuils).
     """
-    if "is_attack" not in results:
+    if "is_attack" not in results or len(results) == 0:
         return None
     y = results["is_attack"].values
     pred = (results["level"] != "Normal").astype(int).values
-    strict = (results["level"] == "Anomalous").astype(int).values
-    metrics = {
+    strict = (results["level"] == "Anomalie").astype(int).values
+    m = {
+        "n": len(results),
         "accuracy": accuracy_score(y, pred),
         "precision": precision_score(y, pred, zero_division=0),
         "recall": recall_score(y, pred, zero_division=0),
@@ -136,16 +137,16 @@ def evaluate(results: pd.DataFrame) -> dict | None:
         "confusion_matrix": confusion_matrix(y, pred, labels=[0, 1]),
         "strict_precision": precision_score(y, strict, zero_division=0),
         "strict_recall": recall_score(y, strict, zero_division=0),
+        "false_positive_rate": float(pred[y == 0].mean()) if (y == 0).any() else float("nan"),
+        "roc_auc": roc_auc_score(y, results["anomaly_score"].values) if len(set(y)) == 2 else float("nan"),
         "level_vs_truth": pd.crosstab(
-            results["level"], results["is_attack"].map({0: "Actual normal", 1: "Actual attack"})
-        ).reindex(index=LEVELS, columns=["Actual normal", "Actual attack"], fill_value=0),
-        "roc_auc": roc_auc_score(y, -results["score"].values) if len(set(y)) == 2 else float("nan"),
+            results["level"], results["is_attack"].map({0: "Normal réel", 1: "Attaque réelle"})
+        ).reindex(index=LEVELS, columns=["Normal réel", "Attaque réelle"], fill_value=0),
     }
     if "attack_category" in results:
-        metrics["by_category"] = (
-            results.assign(flagged=pred)
-            .groupby("attack_category")
-            .agg(connections=("flagged", "size"), flagged_rate=("flagged", "mean"))
-            .sort_values("connections", ascending=False)
+        m["by_category"] = (
+            results.assign(flagged=pred).groupby("attack_category")
+            .agg(connexions=("flagged", "size"), taux_signale=("flagged", "mean"))
+            .sort_values("connexions", ascending=False)
         )
-    return metrics
+    return m

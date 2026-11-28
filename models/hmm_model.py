@@ -109,7 +109,7 @@ def select_n_states(X_fit, len_fit, X_val, len_val, candidates=range(2, 9),
             "converged": bool(model.monitor_.converged),
         })
         if progress:
-            progress((i + 1) / len(candidates), f"K = {k} trained")
+            progress((i + 1) / len(candidates), f"K = {k} entraîné")
     return pd.DataFrame(rows), models
 
 
@@ -244,11 +244,11 @@ def describe_states(model: GaussianHMM, feature_names: list[str], top: int = 3) 
         order = mu.abs().sort_values(ascending=False).index[:top]
         desc = ", ".join(f"{'+' if mu[f] > 0 else '-'}{f}" for f in order)
         rows.append({
-            "state": j,
-            "long_run_share": pi_inf[j],
-            "self_transition": model.transmat_[j, j],
-            "expected_duration": 1.0 / max(1.0 - model.transmat_[j, j], 1e-12),
-            "distinctive_features": desc,
+            "etat": f"S{j}",
+            "part_long_terme": pi_inf[j],
+            "auto_transition": model.transmat_[j, j],
+            "duree_moyenne": 1.0 / max(1.0 - model.transmat_[j, j], 1e-12),
+            "variables_distinctives": desc,
         })
     return pd.DataFrame(rows)
 

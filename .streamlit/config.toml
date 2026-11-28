@@ -1,12 +1,13 @@
 [theme]
-base = "dark"
-primaryColor = "#338ced"
-backgroundColor = "#0d1117"
-secondaryBackgroundColor = "#161b22"
-textColor = "#e6edf3"
+base = "light"
+primaryColor = "#e5484d"
+backgroundColor = "#f6f8fb"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#191919"
 
 [server]
 headless = true
+maxUploadSize = 500
 
 [browser]
 gatherUsageStats = false

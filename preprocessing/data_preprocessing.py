@@ -1,18 +1,17 @@
 """
 data_preprocessing.py
 =====================
-Purpose
-    Load the NSL-KDD dataset, clean it, and turn each network connection into a
-    numeric observation vector o_t that the Gaussian HMM can model.
+Rôle
+    Charger les données réseau (NSL-KDD ou un CSV importé), les nettoyer et
+    transformer chaque connexion en un vecteur numérique o_t que le HMM
+    gaussien peut modéliser.
 
-Connections to other files
-    * models/hmm_model.py    -> consumes the observation matrix X and the
-                                sequence `lengths` produced here.
-    * detection/anomaly_detection.py -> calls `TrafficPreprocessor.transform`
-                                on any new dataset before scoring it.
-    * train.py / app.py      -> call `load_dataset` and `read_traffic_csv`.
+Liens avec les autres fichiers
+    * models/hmm_model.py            -> reçoit la matrice X et les `lengths`
+    * detection/anomaly_detection.py -> appelle TrafficPreprocessor.transform
+    * train.py / app.py              -> load_dataset, read_traffic_csv, ...
 
-Run directly to (re)build data/network_traffic.csv from the raw NSL-KDD files:
+Exécution directe (reconstruit data/network_traffic.csv) :
     python -m preprocessing.data_preprocessing
 """
 from __future__ import annotations
@@ -28,7 +27,7 @@ RAW_DIR = ROOT / "data" / "raw"
 DATA_PATH = ROOT / "data" / "network_traffic.csv"
 
 # --------------------------------------------------------------------------- #
-# NSL-KDD schema
+# Schéma NSL-KDD
 # --------------------------------------------------------------------------- #
 NSL_KDD_FEATURES = [
     "duration", "protocol_type", "service", "flag", "src_bytes", "dst_bytes",
@@ -45,7 +44,7 @@ NSL_KDD_FEATURES = [
 ]
 NSL_KDD_COLUMNS = NSL_KDD_FEATURES + ["label", "difficulty"]
 
-# Standard mapping of NSL-KDD attack names to the four attack families.
+# Correspondance standard : nom d'attaque NSL-KDD -> famille d'attaque.
 ATTACK_CATEGORIES = {
     "DoS": ["back", "land", "neptune", "pod", "smurf", "teardrop", "apache2",
             "mailbomb", "processtable", "udpstorm", "worm"],
@@ -59,90 +58,85 @@ ATTACK_CATEGORIES = {
 _ATTACK_TO_CATEGORY = {a: c for c, attacks in ATTACK_CATEGORIES.items() for a in attacks}
 
 # --------------------------------------------------------------------------- #
-# Features used by the HMM
+# Variables utilisées par défaut (NSL-KDD)
 # --------------------------------------------------------------------------- #
-# Heavy-tailed counts/volumes: log(1+x) makes them closer to Gaussian.
+# Volumes / comptages à queue lourde : log(1+x) les rend plus proches d'une gaussienne.
 LOG_FEATURES = ["duration", "src_bytes", "dst_bytes", "count", "srv_count",
                 "dst_host_count", "dst_host_srv_count"]
-# Rates in [0, 1] and binary flags: used as they are.
 RATE_FEATURES = ["logged_in", "serror_rate", "rerror_rate", "same_srv_rate",
                  "diff_srv_rate", "dst_host_same_srv_rate",
                  "dst_host_diff_srv_rate", "dst_host_serror_rate",
                  "dst_host_rerror_rate"]
 NUMERIC_FEATURES = LOG_FEATURES + RATE_FEATURES
-# Categorical variables -> one-hot encoding with a fixed set of categories.
-CATEGORICAL_FEATURES = {
-    "protocol_type": ["tcp", "udp", "icmp"],
-    "flag": ["SF", "S0", "REJ", "RST", "OTHER"],
-}
+CATEGORICAL_FEATURES = ["protocol_type", "flag"]
 
-# How the project's "traffic concepts" map to NSL-KDD columns.
-# NSL-KDD has no raw packet counter, so it is reported as not available.
+# Colonnes qui ne sont jamais des variables d'entrée.
+NON_FEATURE_COLUMNS = {"record_id", "split", "label", "difficulty", "attack_category",
+                       "is_attack", "attack_cat", "class", "attack"}
+LABEL_CANDIDATES = ["label", "class", "attack_cat", "attack"]
+NORMAL_VALUES = {"normal", "benign", "0", "0.0", "none"}
+
 FEATURE_DESCRIPTIONS = {
-    "duration": "Connection duration (seconds)",
-    "src_bytes": "Data transferred: bytes source -> destination",
-    "dst_bytes": "Data transferred: bytes destination -> source",
-    "count": "Number of connections to the same host (last 2 s)",
-    "srv_count": "Number of connections to the same service (last 2 s)",
-    "dst_host_count": "Connections to the same destination host (last 100)",
-    "dst_host_srv_count": "Connections to the same host+service (last 100)",
-    "logged_in": "1 if the login succeeded",
-    "serror_rate": "Share of connections with SYN errors",
-    "rerror_rate": "Share of connections with REJ errors",
-    "same_srv_rate": "Share of connections to the same service",
-    "diff_srv_rate": "Share of connections to different services",
-    "dst_host_same_srv_rate": "Same as above, over the last 100 connections",
-    "dst_host_diff_srv_rate": "Same as above, over the last 100 connections",
-    "dst_host_serror_rate": "SYN-error share, last 100 connections to host",
-    "dst_host_rerror_rate": "REJ-error share, last 100 connections to host",
-    "protocol_type": "Transport protocol (tcp / udp / icmp)",
-    "flag": "Connection status flag (SF = normal completion, S0 = no reply ...)",
+    "duration": "Durée de la connexion (s)",
+    "src_bytes": "Données transférées : octets source → destination",
+    "dst_bytes": "Données transférées : octets destination → source",
+    "count": "Nombre de connexions vers le même hôte (2 dernières s)",
+    "srv_count": "Nombre de connexions vers le même service (2 dernières s)",
+    "dst_host_count": "Connexions vers le même hôte (100 dernières)",
+    "dst_host_srv_count": "Connexions vers le même hôte + service (100 dernières)",
+    "logged_in": "1 si l'authentification a réussi",
+    "serror_rate": "Part des connexions avec erreur SYN",
+    "rerror_rate": "Part des connexions rejetées (REJ)",
+    "same_srv_rate": "Part des connexions vers le même service",
+    "diff_srv_rate": "Part des connexions vers des services différents",
+    "dst_host_same_srv_rate": "Idem, sur les 100 dernières connexions",
+    "dst_host_diff_srv_rate": "Idem, sur les 100 dernières connexions",
+    "dst_host_serror_rate": "Part d'erreurs SYN vers l'hôte (100 dernières)",
+    "dst_host_rerror_rate": "Part de rejets vers l'hôte (100 dernières)",
+    "protocol_type": "Protocole de transport (tcp / udp / icmp)",
+    "flag": "État de la connexion (SF = terminée normalement, S0 = sans réponse…)",
 }
 
 
-def _group_flag(flag: pd.Series) -> pd.Series:
-    """Reduce the 11 NSL-KDD flags to 5 groups (keeps the one-hot small)."""
-    flag = flag.astype(str).str.upper().str.strip()
-    out = pd.Series("OTHER", index=flag.index)
-    out[flag == "SF"] = "SF"
-    out[flag == "S0"] = "S0"
-    out[flag == "REJ"] = "REJ"
-    out[flag.str.startswith("RST")] = "RST"
-    return out
+# --------------------------------------------------------------------------- #
+# Chargement
+# --------------------------------------------------------------------------- #
+def find_label_column(df: pd.DataFrame) -> str | None:
+    lower = {c.strip().lower(): c for c in df.columns}
+    return next((lower[c] for c in LABEL_CANDIDATES if c in lower), None)
 
 
-# --------------------------------------------------------------------------- #
-# Loading
-# --------------------------------------------------------------------------- #
 def add_label_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """Add `attack_category` and binary `is_attack` when a `label` column exists.
+    """Ajoute `label`, `attack_category` et `is_attack` (0/1) si une colonne de
+    vérité terrain existe (label, Label, class, attack_cat…).
 
-    These are GROUND-TRUTH labels from the dataset. The HMM never sees them when
-    scoring; they are only used to select normal training data and to evaluate.
+    Ce sont les étiquettes du DATASET. Le HMM ne les voit jamais pour calculer
+    les scores : elles servent uniquement à choisir le trafic normal
+    d'entraînement et à évaluer les résultats.
     """
-    if "label" not in df.columns:
+    col = find_label_column(df)
+    if col is None:
         return df
     df = df.copy()
-    df["label"] = df["label"].astype(str).str.strip().str.rstrip(".")
-    df["attack_category"] = df["label"].map(_ATTACK_TO_CATEGORY)
-    df.loc[df["label"] == "normal", "attack_category"] = "Normal"
-    df["attack_category"] = df["attack_category"].fillna("Other attack")
-    df["is_attack"] = (df["label"] != "normal").astype(int)
+    lab = df[col].astype(str).str.strip().str.rstrip(".")
+    df["label"] = lab
+    df["is_attack"] = (~lab.str.lower().isin(NORMAL_VALUES)).astype(int)
+    source = df["attack_cat"].astype(str).str.strip() if "attack_cat" in df else lab
+    cat = source.map(_ATTACK_TO_CATEGORY).fillna(source)
+    cat[df["is_attack"] == 0] = "Normal"
+    top = cat.value_counts().index[:8]
+    df["attack_category"] = cat.where(cat.isin(top), "Autre attaque")
     return df
 
 
 def load_raw_nsl_kdd(path: Path) -> pd.DataFrame:
-    """Read a raw NSL-KDD file (no header, 43 columns)."""
-    df = pd.read_csv(path, header=None, names=NSL_KDD_COLUMNS)
-    return add_label_columns(df)
+    """Lit un fichier NSL-KDD brut (sans en-tête, 43 colonnes)."""
+    return add_label_columns(pd.read_csv(path, header=None, names=NSL_KDD_COLUMNS))
 
 
 def prepare_dataset(raw_dir: Path = RAW_DIR, out_path: Path = DATA_PATH) -> pd.DataFrame:
-    """Merge KDDTrain+ and KDDTest+ into one CSV with a `split` column.
-
-    The original row order is preserved (`record_id`), because the HMM treats the
-    rows as an ordered observation sequence.
-    """
+    """Fusionne KDDTrain+ et KDDTest+ dans un CSV avec une colonne `split`.
+    L'ordre des lignes est conservé : le HMM lit les connexions comme une séquence."""
     train = load_raw_nsl_kdd(raw_dir / "KDDTrain+.txt")
     test = load_raw_nsl_kdd(raw_dir / "KDDTest+.txt")
     train.insert(0, "split", "train")
@@ -155,123 +149,141 @@ def prepare_dataset(raw_dir: Path = RAW_DIR, out_path: Path = DATA_PATH) -> pd.D
 
 
 def load_dataset(path: Path = DATA_PATH) -> pd.DataFrame:
-    """Load data/network_traffic.csv, building it from the raw files if needed."""
+    """Charge data/network_traffic.csv (le construit depuis data/raw si besoin)."""
     if not Path(path).exists():
         return prepare_dataset(out_path=Path(path))
     return add_label_columns(pd.read_csv(path))
 
 
 def read_traffic_csv(file) -> pd.DataFrame:
-    """Read a user-uploaded CSV, with or without a header row.
-
-    Accepts the project CSV format, or raw NSL-KDD files (41, 42 or 43 columns
-    without header).
-    """
-    df = pd.read_csv(file)
-    if "src_bytes" not in df.columns:
+    """Lit un CSV importé, avec ou sans ligne d'en-tête.
+    Les fichiers NSL-KDD bruts (41, 42 ou 43 colonnes sans en-tête) sont reconnus."""
+    df = pd.read_csv(file, low_memory=False)
+    numeric_names = sum(str(c).replace(".", "").isdigit() for c in df.columns)
+    if numeric_names > len(df.columns) / 2:  # la 1re ligne était des données
         if hasattr(file, "seek"):
             file.seek(0)
-        df = pd.read_csv(file, header=None)
-        n = df.shape[1]
-        if n in (41, 42, 43):
-            df.columns = NSL_KDD_COLUMNS[:n]
+        df = pd.read_csv(file, header=None, low_memory=False)
+        if df.shape[1] in (41, 42, 43):
+            df.columns = NSL_KDD_COLUMNS[:df.shape[1]]
         else:
-            raise ValueError(
-                f"Unrecognised format: {n} columns and no 'src_bytes' header. "
-                "Upload an NSL-KDD file or a CSV with NSL-KDD column names."
-            )
+            df.columns = [f"col_{i}" for i in range(df.shape[1])]
+    df.columns = [str(c).strip() for c in df.columns]
     return add_label_columns(df)
 
 
+def candidate_columns(df: pd.DataFrame) -> tuple[list[str], list[str]]:
+    """Colonnes numériques et catégorielles utilisables comme variables."""
+    usable = [c for c in df.columns if c not in NON_FEATURE_COLUMNS]
+    numeric = [c for c in usable if pd.api.types.is_numeric_dtype(df[c]) and df[c].nunique() > 1]
+    categorical = [c for c in usable if c not in numeric and 1 < df[c].nunique() <= 50]
+    return numeric, categorical
+
+
+def default_columns(df: pd.DataFrame) -> tuple[list[str], list[str]]:
+    """Sélection par défaut : les variables NSL-KDD si présentes, sinon jusqu'à
+    15 colonnes numériques."""
+    numeric, categorical = candidate_columns(df)
+    nsl_num = [c for c in NUMERIC_FEATURES if c in numeric]
+    if len(nsl_num) >= 5:
+        return nsl_num, [c for c in CATEGORICAL_FEATURES if c in categorical]
+    return numeric[:15], []
+
+
 def dataset_summary(df: pd.DataFrame) -> dict:
-    """Basic quality report shown on the Dataset page."""
-    required = NUMERIC_FEATURES + list(CATEGORICAL_FEATURES)
     return {
         "rows": len(df),
         "columns": df.shape[1],
         "missing_values": int(df.isna().sum().sum()),
         "duplicate_rows": int(df.duplicated().sum()),
-        "missing_required_columns": [c for c in required if c not in df.columns],
         "has_labels": "is_attack" in df.columns,
     }
 
 
 # --------------------------------------------------------------------------- #
-# Feature engineering
+# Ingénierie des variables
 # --------------------------------------------------------------------------- #
 class TrafficPreprocessor:
-    """Cleans a traffic DataFrame and turns it into standardized vectors.
+    """Nettoie un DataFrame de trafic et le transforme en vecteurs standardisés.
 
-    Steps (all parameters learned in `fit` on the TRAINING data only):
-      1. Coerce numeric columns, replace +/-inf, impute missing values with the
-         training median (numeric) or 'OTHER' (categorical).
-      2. log(1 + x) on heavy-tailed volume/count features.
-      3. One-hot encode protocol_type and grouped flag.
-      4. Standardize: z = (x - mean) / std.
+    Étapes (tous les paramètres sont appris dans `fit` sur la partie
+    ENTRAÎNEMENT uniquement) :
+      1. conversion en nombres, ±inf -> manquant, imputation par la médiane
+         (numérique) ou 'OTHER' (catégoriel) ;
+      2. log(1 + x) sur les variables positives à queue lourde ;
+      3. encodage one-hot des variables catégorielles (6 modalités les plus
+         fréquentes + OTHER) ;
+      4. standardisation z = (x - moyenne) / écart-type.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, numeric_features: list[str] | None = None,
+                 categorical_features: list[str] | None = None, top_categories: int = 6) -> None:
+        self.numeric_features = list(numeric_features if numeric_features is not None else NUMERIC_FEATURES)
+        self.categorical_features = list(categorical_features if categorical_features is not None
+                                         else CATEGORICAL_FEATURES)
+        self.top_categories = top_categories
         self.medians_: dict[str, float] = {}
+        self.log_features_: list[str] = []
+        self.categories_: dict[str, list[str]] = {}
         self.scaler_ = StandardScaler()
         self.feature_names_: list[str] = []
 
-    # -- internal ---------------------------------------------------------- #
-    def _clean(self, df: pd.DataFrame) -> pd.DataFrame:
+    def _numeric(self, df: pd.DataFrame) -> pd.DataFrame:
         out = pd.DataFrame(index=df.index)
-        for col in NUMERIC_FEATURES:
-            values = pd.to_numeric(df[col], errors="coerce") if col in df else np.nan
-            values = pd.Series(values, index=df.index).replace([np.inf, -np.inf], np.nan)
-            fill = self.medians_.get(col, values.median())
-            out[col] = values.fillna(0.0 if pd.isna(fill) else fill).clip(lower=0)
-        out["protocol_type"] = (
-            df["protocol_type"].astype(str).str.lower().str.strip()
-            if "protocol_type" in df else "OTHER"
-        )
-        out["flag"] = _group_flag(df["flag"]) if "flag" in df else "OTHER"
+        for col in self.numeric_features:
+            values = pd.to_numeric(df[col], errors="coerce") if col in df else pd.Series(np.nan, index=df.index)
+            out[col] = values.replace([np.inf, -np.inf], np.nan)
         return out
 
-    def _engineer(self, clean: pd.DataFrame) -> pd.DataFrame:
-        feats = clean[NUMERIC_FEATURES].copy()
-        feats[LOG_FEATURES] = np.log1p(feats[LOG_FEATURES])
-        for col, cats in CATEGORICAL_FEATURES.items():
-            for cat in cats:
-                feats[f"{col}={cat}"] = (clean[col] == cat).astype(float)
+    def _categorical(self, df: pd.DataFrame, col: str) -> pd.Series:
+        if col not in df:
+            return pd.Series("OTHER", index=df.index)
+        return df[col].astype(str).str.strip().replace({"nan": "OTHER", "": "OTHER", "None": "OTHER"})
+
+    def _engineer(self, df: pd.DataFrame) -> pd.DataFrame:
+        num = self._numeric(df)
+        feats = num.fillna(pd.Series(self.medians_)).fillna(0.0)
+        for col in self.log_features_:
+            feats[col] = np.log1p(feats[col].clip(lower=0))
+        for col, cats in self.categories_.items():
+            values = self._categorical(df, col)
+            values = values.where(values.isin(cats), "OTHER")
+            for cat in cats + ["OTHER"]:
+                feats[f"{col}={cat}"] = (values == cat).astype(float)
         return feats
 
-    # -- public ------------------------------------------------------------ #
     def fit(self, df: pd.DataFrame) -> "TrafficPreprocessor":
-        raw = self._clean(df)
-        self.medians_ = raw[NUMERIC_FEATURES].median().to_dict()
-        feats = self._engineer(raw)
+        num = self._numeric(df)
+        self.medians_ = num.median().fillna(0.0).to_dict()
+        self.log_features_ = [
+            c for c in self.numeric_features
+            if c in LOG_FEATURES or (num[c].min() >= 0 and num[c].max() > 10 and num[c].skew() > 2)
+        ]
+        self.categories_ = {
+            col: [c for c in self._categorical(df, col).value_counts().index[:self.top_categories] if c != "OTHER"]
+            for col in self.categorical_features
+        }
+        feats = self._engineer(df)
         self.feature_names_ = list(feats.columns)
         self.scaler_.fit(feats.values)
         return self
 
     def transform(self, df: pd.DataFrame) -> np.ndarray:
-        feats = self._engineer(self._clean(df))
+        feats = self._engineer(df)
         return self.scaler_.transform(feats[self.feature_names_].values)
-
-    def inverse_feature_values(self, z: np.ndarray) -> pd.DataFrame:
-        """Map standardized vectors back to readable units (undo z-score + log)."""
-        x = pd.DataFrame(self.scaler_.inverse_transform(z), columns=self.feature_names_)
-        x[LOG_FEATURES] = np.expm1(x[LOG_FEATURES])
-        return x
 
 
 def make_lengths(n_obs: int, seq_len: int) -> np.ndarray:
-    """Cut an ordered series of n_obs observations into consecutive sequences.
-
-    hmmlearn expects the concatenated matrix X plus a `lengths` array; the
-    forward recursion restarts (from pi) at the start of each sequence.
-    """
+    """Découpe une série ordonnée de n_obs observations en séquences consécutives.
+    hmmlearn attend la matrice X concaténée + un tableau `lengths` ; la récursion
+    Forward repart de π au début de chaque séquence."""
     if n_obs <= 0:
         return np.array([], dtype=int)
     n_full, rest = divmod(n_obs, seq_len)
-    lengths = [seq_len] * n_full + ([rest] if rest else [])
-    return np.asarray(lengths, dtype=int)
+    return np.asarray([seq_len] * n_full + ([rest] if rest else []), dtype=int)
 
 
 if __name__ == "__main__":
     data = prepare_dataset()
-    print(f"Wrote {DATA_PATH} - {len(data):,} rows")
+    print(f"Écrit {DATA_PATH} - {len(data):,} lignes")
     print(data.groupby(["split", "attack_category"]).size().unstack(fill_value=0))

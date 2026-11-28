@@ -1,513 +1,388 @@
 """
-app.py - Streamlit entry point
-==============================
-Run with:   streamlit run app.py
+app.py — Application Streamlit (point d'entrée)
+===============================================
+Lancement :   streamlit run app.py
 
-Pages (sidebar navigation)
-    Dashboard          overview of the analyzed traffic
-    Dataset            choose / upload data, statistics, preprocessing
-    HMM Model          hidden states, transition & emission probabilities,
-                       BIC model selection, retraining
-    Anomaly Detection  scores, thresholds, Viterbi path, results table
-    Evaluation         accuracy / precision / recall / F1 / confusion matrix
-    Theory             the mathematics of the HMM used in this project
+Déroulement (une seule page)
+    Barre latérale : source des données, paramètres du HMM, seuils.
+    1. Données                 aperçu, statistiques, choix des colonnes, bouton « Entraîner »
+    2. Résultats de détection  Normal / Suspect / Anomalie, graphiques
+    3. Détails                 tableau des connexions, téléchargement CSV
+    4. Modèle HMM              états cachés, transitions, émissions, Viterbi, BIC
+    5. Évaluation              accuracy, précision, rappel, F1, matrice de confusion
+    + Explication mathématique
 
-How the files connect
-    preprocessing/data_preprocessing.py  -> load + clean + encode data
-    models/hmm_model.py                  -> Gaussian HMM, Forward, Viterbi
-    detection/anomaly_detection.py       -> scores -> Normal/Suspicious/Anomalous
-    visualization/dashboard.py           -> theme + Plotly figures
-    train.py                             -> full training pipeline
+Liens entre les fichiers
+    preprocessing/data_preprocessing.py -> chargement, nettoyage, encodage
+    train.py                            -> entraînement du HMM (fit_hmm_bundle)
+    models/hmm_model.py                 -> HMM gaussien, Forward, Viterbi, sauvegarde
+    detection/anomaly_detection.py      -> scores -> Normal / Suspect / Anomalie
+    visualization/dashboard.py          -> style + graphiques Plotly
 """
 from __future__ import annotations
 
+import io
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import streamlit as st
 
-from detection.anomaly_detection import (LEVELS, analyze_traffic, evaluate,
-                                         sequence_table, thresholds_from_bundle)
+from detection.anomaly_detection import (LEVELS, analyze_traffic, apply_thresholds,
+                                         evaluate, sequence_table, thresholds_from_bundle)
 from models.hmm_model import MODEL_PATH, load_bundle, stationary_distribution
-from preprocessing.data_preprocessing import (CATEGORICAL_FEATURES, FEATURE_DESCRIPTIONS,
-                                              LOG_FEATURES, NUMERIC_FEATURES,
-                                              dataset_summary, load_dataset,
-                                              read_traffic_csv)
+from preprocessing.data_preprocessing import (FEATURE_DESCRIPTIONS, candidate_columns,
+                                              dataset_summary, default_columns,
+                                              load_dataset, read_traffic_csv)
+from train import TEST, fit_hmm_bundle, split_parts
 from visualization import dashboard as viz
 
 ROOT = Path(__file__).resolve().parent
 LOGO = ROOT / "assets" / "logo.png"
-
-st.set_page_config(page_title="HMM Network Anomaly Detection", page_icon="🛡️", layout="wide")
-st.markdown(viz.CSS, unsafe_allow_html=True)
 PLOT_CFG = {"displaylogo": False}
 
+st.set_page_config(page_title="Détection des anomalies réseau", page_icon="🛡️", layout="wide")
+st.markdown(viz.CSS, unsafe_allow_html=True)
 
-# --------------------------------------------------------------------------- #
-# Cached loaders
-# --------------------------------------------------------------------------- #
-@st.cache_data(show_spinner="Loading NSL-KDD ...")
-def load_full_dataset() -> pd.DataFrame:
+
+@st.cache_data(show_spinner="Chargement de NSL-KDD…")
+def load_builtin() -> pd.DataFrame:
     return load_dataset()
 
 
-@st.cache_resource(show_spinner="Loading trained HMM ...")
-def get_bundle(model_mtime: float):
-    return load_bundle()
-
-
-@st.cache_data(show_spinner="Running Forward and Viterbi algorithms ...", max_entries=6)
-def run_analysis(_bundle, model_mtime: float, data_key: str, _df: pd.DataFrame,
-                 s_pct: float, a_pct: float) -> tuple[pd.DataFrame, dict]:
-    thresholds = thresholds_from_bundle(_bundle, s_pct, a_pct)
-    return analyze_traffic(_bundle, _df, thresholds), thresholds
-
-
-def model_mtime() -> float:
-    return MODEL_PATH.stat().st_mtime if MODEL_PATH.exists() else 0.0
+@st.cache_data(show_spinner="Lecture du fichier…")
+def load_upload(content: bytes) -> pd.DataFrame:
+    return read_traffic_csv(io.BytesIO(content))
 
 
 def fmt(n: float) -> str:
-    return f"{n:,.0f}"
-
-
-def train_now(**kwargs) -> None:
-    from train import run_training  # imported lazily: only needed for training
-    bar = st.progress(0.0, text="Training HMM (Baum-Welch) ...")
-    run_training(progress=lambda p, msg: bar.progress(p, text=msg), **kwargs)
-    get_bundle.clear()
-    run_analysis.clear()
-    st.success("Model trained and saved to models/trained_model.pkl")
-    st.rerun()
+    return f"{n:,.0f}".replace(",", " ")
 
 
 # --------------------------------------------------------------------------- #
-# Sidebar
+# Barre latérale
 # --------------------------------------------------------------------------- #
 with st.sidebar:
     if LOGO.exists():
-        st.image(str(LOGO), width=72)
-    st.markdown("### HMM Anomaly Detector")
-    st.caption("Probability Modeling project · NSL-KDD")
-    page = st.radio("Navigation", ["🏠 Dashboard", "📂 Dataset", "🧠 HMM Model",
-                                   "🚨 Anomaly Detection", "📈 Evaluation", "📘 Theory"],
-                    label_visibility="collapsed")
+        st.image(str(LOGO), width=64)
+    st.header("Configuration")
+    source = st.radio("Source des données", ["Dataset NSL-KDD fourni", "Importer un CSV"])
+    uploaded = None
+    if source == "Importer un CSV":
+        uploaded = st.file_uploader("Importer un dataset CSV", type=["csv", "txt"])
+    st.info("Le dataset doit être organisé en lignes (connexions) et colonnes (caractéristiques). "
+            "Gardez l'ordre chronologique si possible.")
+
+    st.header("Paramètres HMM")
+    auto_k = st.checkbox("Choisir K automatiquement (BIC, 2 à 6)", value=False)
+    n_states = st.slider("Nombre d'états cachés", 2, 8, 4, disabled=auto_k)
+    seq_len = st.slider("Taille d'une séquence", 10, 200, 100, step=10)
+    train_frac = st.slider("Partie utilisée pour l'entraînement", 0.5, 0.9, 0.8, 0.05,
+                           help="Les premières lignes servent à l'entraînement, les suivantes au test. "
+                                "Pour NSL-KDD fourni, le split officiel KDDTrain+ / KDDTest+ est utilisé.")
+    normal_only = st.checkbox("Entraîner sur le trafic normal uniquement", value=True,
+                              help="Nécessite une colonne de labels. Le HMM apprend alors ce qu'est un "
+                                   "trafic normal, et tout trafic improbable est signalé.")
+
+    st.header("Seuils de décision")
+    q_s = st.slider("Seuil suspect (quantile)", 0.80, 0.995, 0.95, 0.005,
+                    help="Quantile du score d'anomalie sur le trafic normal de validation.")
+    q_a = st.slider("Seuil anomalie (quantile)", q_s, 0.999, max(0.99, q_s), 0.001)
     st.divider()
-    st.markdown("**Decision thresholds**")
-    st.caption("Percentiles of the score on held-out *normal* traffic.")
-    s_pct = st.slider("Suspicious below percentile", 1.0, 20.0, 5.0, 0.5)
-    a_pct = st.slider("Anomalous below percentile", 0.1, s_pct, min(1.0, s_pct), 0.1)
-
-bundle = get_bundle(model_mtime())
-full_df = load_full_dataset()
-
-if "data_key" not in st.session_state:
-    st.session_state.data_key = "KDDTest+ (unseen test split)"
-    st.session_state.df = full_df[full_df["split"] == "test"].reset_index(drop=True)
-df: pd.DataFrame = st.session_state.df
-data_key: str = st.session_state.data_key
-
-with st.sidebar:
-    st.divider()
-    st.markdown(f"**Data:** {data_key}  \n{fmt(len(df))} connections")
-    if bundle:
-        st.markdown(f"**Model:** Gaussian HMM, K = {bundle['n_states']} states")
-    else:
-        st.warning("No trained model yet.")
-
-results, thresholds = (None, None)
-if bundle is not None:
-    results, thresholds = run_analysis(bundle, model_mtime(), data_key, df, s_pct, a_pct)
-
-
-def need_model() -> bool:
-    """Show a train button when no model exists. Returns True if missing."""
-    if bundle is not None:
-        return False
-    st.info("No trained model found. Train it once (about 40 s), or run `python train.py`.")
-    if st.button("Train the HMM now", type="primary"):
-        train_now()
-    return True
-
+    load_saved = st.button("📂 Charger le modèle sauvegardé", width="stretch",
+                           disabled=not MODEL_PATH.exists())
 
 # --------------------------------------------------------------------------- #
-# Pages
+# En-tête + données
 # --------------------------------------------------------------------------- #
-def page_dashboard():
-    st.markdown(viz.hero("🛡️ Network Anomaly Detection with Hidden Markov Models",
-                         "A Gaussian HMM learns the probability law of normal traffic; "
-                         "connections that are improbable under it are flagged."),
-                unsafe_allow_html=True)
-    if need_model():
-        return
-    counts = results["level"].value_counts().reindex(LEVELS, fill_value=0)
-    n = len(results)
-    cols = st.columns(4)
-    cards = [("Analyzed connections", fmt(n), data_key, viz.ACCENT, "◉")] + [
-        (f"{lvl} traffic", fmt(counts[lvl]), f"{counts[lvl] / n:.1%} of connections",
-         viz.STATUS_COLORS[lvl], viz.STATUS_ICONS[lvl]) for lvl in LEVELS]
-    for col, (t, v, s, c, i) in zip(cols, cards):
-        col.markdown(viz.metric_card(t, v, s, c, i), unsafe_allow_html=True)
-    st.write("")
-    c1, c2 = st.columns([1, 1.25])
-    c1.plotly_chart(viz.fig_level_donut(results), width="stretch", config=PLOT_CFG)
-    c2.plotly_chart(viz.fig_levels_by_category(results), width="stretch", config=PLOT_CFG)
-    window = max(50, min(500, n // 40))
-    st.plotly_chart(viz.fig_traffic_evolution(results, window), width="stretch", config=PLOT_CFG)
-    m = evaluate(results)
-    if m:
-        st.markdown(viz.note(
-            f"Against the dataset labels: precision <b>{m['precision']:.1%}</b>, recall "
-            f"<b>{m['recall']:.1%}</b>, F1 <b>{m['f1']:.3f}</b>, ROC-AUC <b>{m['roc_auc']:.3f}</b>. "
-            "Labels are used only for this comparison, never by the model."), unsafe_allow_html=True)
-
-
-def page_dataset():
-    st.markdown(viz.hero("📂 Dataset management",
-                         "NSL-KDD: 41 features per connection + label. Upload your own CSV in the same format."),
-                unsafe_allow_html=True)
-    sources = ["KDDTest+ (unseen test split)", "KDDTrain+ (training split)", "Upload a CSV"]
-    current = data_key if data_key in sources else "Upload a CSV"
-    choice = st.radio("Data source", sources, index=sources.index(current), horizontal=True)
-    if choice == "Upload a CSV":
-        up = st.file_uploader("CSV file (NSL-KDD columns, header optional)", type=["csv", "txt"])
-        if up is not None:
-            key = f"Upload: {up.name}"
-            if key != data_key:
-                try:
-                    st.session_state.df = read_traffic_csv(up).reset_index(drop=True)
-                    st.session_state.data_key = key
-                    st.rerun()
-                except Exception as exc:  # show the reason to the user
-                    st.error(f"Could not read this file: {exc}")
-    elif choice != data_key:
-        split = "test" if choice.startswith("KDDTest") else "train"
-        st.session_state.df = full_df[full_df["split"] == split].reset_index(drop=True)
-        st.session_state.data_key = choice
-        st.rerun()
-
-    summ = dataset_summary(df)
-    c = st.columns(5)
-    c[0].metric("Rows", fmt(summ["rows"]))
-    c[1].metric("Columns", summ["columns"])
-    c[2].metric("Missing values", fmt(summ["missing_values"]))
-    c[3].metric("Duplicate rows", fmt(summ["duplicate_rows"]))
-    c[4].metric("Labels available", "Yes" if summ["has_labels"] else "No")
-    if summ["missing_required_columns"]:
-        st.warning("Missing columns (filled with training medians / 'OTHER'): "
-                   + ", ".join(summ["missing_required_columns"]))
-
-    tab1, tab2, tab3 = st.tabs(["Data preview", "Statistics & distributions", "Preprocessing"])
-    with tab1:
-        st.dataframe(df.head(500), width="stretch", height=380)
-        st.caption("First 500 rows. Row order is kept: the HMM reads connections as a sequence.")
-    with tab2:
-        if "attack_category" in df:
-            a, b = st.columns([1, 1.4])
-            a.plotly_chart(viz.fig_category_counts(df), width="stretch", config=PLOT_CFG)
-            with b:
-                feat = st.selectbox("Feature", NUMERIC_FEATURES,
-                                    format_func=lambda f: f"{f} – {FEATURE_DESCRIPTIONS.get(f, '')}")
-                st.plotly_chart(viz.fig_feature_distribution(df, feat, feat in LOG_FEATURES),
-                                width="stretch", config=PLOT_CFG)
-        else:
-            feat = st.selectbox("Feature", NUMERIC_FEATURES)
-            st.plotly_chart(viz.fig_feature_distribution(df, feat, feat in LOG_FEATURES),
-                            width="stretch", config=PLOT_CFG)
-        present = [f for f in NUMERIC_FEATURES if f in df]
-        st.dataframe(df[present].describe().T.round(3), width="stretch")
-    with tab3:
-        st.markdown("""
-**Pipeline applied to every connection** (parameters learned on KDDTrain+ only):
-
-1. **Feature selection** – 16 numeric + 2 categorical features describing data volume,
-   connection counts, duration and error rates (table below).
-2. **Missing values** – non-numeric / infinite values become missing and are filled with the
-   *training* median; unknown categories become `OTHER`.
-3. **Log transform** – `log(1+x)` on heavy-tailed volumes and counts so a Gaussian emission is reasonable.
-4. **Encoding** – one-hot for `protocol_type` (3) and grouped `flag` (5).
-5. **Normalization** – z-score $z=(x-\\bar x)/s$ with `StandardScaler`.
-6. **Sequences** – rows are kept in file order and cut into sequences of 100 connections
-   (the `lengths` argument of hmmlearn).
-7. **Train / test** – the HMM is fitted on *normal* KDDTrain+ connections (last 20 % of sequences held out
-   to calibrate thresholds); KDDTest+ is the independent test set.
-""")
-        rows = [{"feature": f, "meaning": FEATURE_DESCRIPTIONS.get(f, ""),
-                 "transform": "log(1+x), z-score" if f in LOG_FEATURES else "z-score"}
-                for f in NUMERIC_FEATURES]
-        rows += [{"feature": f, "meaning": FEATURE_DESCRIPTIONS.get(f, ""),
-                  "transform": f"one-hot {cats}"} for f, cats in CATEGORICAL_FEATURES.items()]
-        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
-        st.markdown(viz.note("NSL-KDD has no raw <i>packet count</i> field; traffic volume is measured in bytes "
-                             "(src_bytes, dst_bytes) and activity by connection counts (count, srv_count)."),
-                    unsafe_allow_html=True)
-
-
-def page_model():
-    st.markdown(viz.hero("🧠 Hidden Markov Model",
-                         "λ = (π, A, B): initial distribution, transition matrix, Gaussian emissions."),
-                unsafe_allow_html=True)
-    with st.expander("⚙️ Retrain the model", expanded=bundle is None):
-        with st.form("train"):
-            auto = st.checkbox("Choose K automatically with BIC (K = 2 … 8)", value=True)
-            k = st.slider("Number of hidden states K (if not automatic)", 2, 8, 4)
-            seq_len = st.select_slider("Sequence length", [50, 100, 200, 500], value=100)
-            normal_only = st.checkbox("Train on normal traffic only (recommended)", value=True)
-            if st.form_submit_button("Train", type="primary"):
-                train_now(n_states=None if auto else k, seq_len=seq_len, normal_only=normal_only)
-    if bundle is None:
-        return
-    model, info = bundle["model"], bundle["train_info"]
-    names = bundle["feature_names"]
-    c = st.columns(5)
-    c[0].metric("Hidden states K", bundle["n_states"])
-    c[1].metric("Observation dim D", len(names))
-    c[2].metric("Training connections", fmt(info["train_connections"]))
-    c[3].metric("EM iterations", info["iterations"])
-    c[4].metric("Converged", "Yes" if info["converged"] else "No")
-    if not bundle["normal_only"]:
-        st.warning("This model was trained on all traffic (normal + attacks), not on normal traffic only.")
-
-    t1, t2, t3, t4, t5 = st.tabs(["Hidden states", "Transition probabilities",
-                                  "Emission probabilities", "Model selection (BIC)", "Algorithm check"])
-    with t1:
-        st.markdown(viz.note(
-            "Hidden states are <b>learned without labels</b>. They are regimes of traffic that the model found "
-            "useful to describe the data — <b>not</b> the classes Normal/DoS/Probe… "
-            "Their description below is read from their mean vectors (+ = above average, − = below)."),
+st.title("🛡️ Détection des anomalies réseau")
+st.markdown('<div class="subtitle">Projet académique — Modèle de Markov Caché (Gaussian HMM)</div>',
             unsafe_allow_html=True)
-        st.dataframe(
-            bundle["state_table"].assign(state=lambda d: "S" + d["state"].astype(str)),
-            width="stretch", hide_index=True,
-            column_config={
-                "long_run_share": st.column_config.ProgressColumn("long-run share π∞", format="%.3f",
-                                                                  min_value=0, max_value=1),
-                "self_transition": st.column_config.NumberColumn("aⱼⱼ", format="%.3f"),
-                "expected_duration": st.column_config.NumberColumn("E[stay] = 1/(1−aⱼⱼ)", format="%.2f"),
-            })
-        a, b = st.columns([1, 1.6])
-        a.plotly_chart(viz.fig_state_occupancy(results, bundle["n_states"]), width="stretch", config=PLOT_CFG)
-        b.plotly_chart(viz.fig_emission_means(model, names), width="stretch", config=PLOT_CFG)
-    with t2:
+
+if source == "Importer un CSV":
+    if uploaded is None:
+        st.warning("Importe un fichier CSV pour commencer.")
+        st.markdown("""
+**Datasets possibles :**
+- **NSL-KDD** : `KDDTrain+.txt` ou `KDDTest+.txt` (reconnus automatiquement, même sans en-tête).
+- **CIC-IDS2017** : flux réseau et types d'attaques (colonne `Label`).
+- **UNSW-NB15** : caractéristiques de trafic et catégories (`label`, `attack_cat`).
+
+Commence avec un petit extrait (quelques milliers de lignes) pour tester l'application.
+""")
+        st.stop()
+    try:
+        df = load_upload(uploaded.getvalue())
+    except Exception as exc:
+        st.error(f"Impossible de lire ce fichier : {exc}")
+        st.stop()
+    data_key = f"upload:{uploaded.name}:{uploaded.size}"
+else:
+    df = load_builtin()
+    data_key = "nsl-kdd"
+
+if st.session_state.get("data_key") != data_key:  # nouvelles données -> anciens résultats effacés
+    st.session_state.pop("results", None)
+    st.session_state.pop("bundle", None)
+    st.session_state["data_key"] = data_key
+
+st.header("1. Données")
+summ = dataset_summary(df)
+c = st.columns(4)
+c[0].metric("Connexions (lignes)", fmt(summ["rows"]))
+c[1].metric("Colonnes", summ["columns"])
+c[2].metric("Valeurs manquantes", fmt(summ["missing_values"]))
+c[3].metric("Labels disponibles", "Oui" if summ["has_labels"] else "Non")
+
+numeric_all, categorical_all = candidate_columns(df)
+with st.expander("Aperçu et statistiques des données"):
+    st.dataframe(df.head(200), width="stretch", height=280)
+    if numeric_all:
+        feat = st.selectbox("Variable à visualiser", numeric_all,
+                            format_func=lambda f: f"{f} — {FEATURE_DESCRIPTIONS.get(f, '')}".rstrip(" —"))
         a, b = st.columns([1.3, 1])
-        a.plotly_chart(viz.fig_transition_matrix(model.transmat_), width="stretch", config=PLOT_CFG)
-        with b:
-            st.markdown("**Initial distribution π** and **stationary distribution π∞** (π∞A = π∞)")
-            st.dataframe(pd.DataFrame({
-                "state": [f"S{j}" for j in range(bundle["n_states"])],
-                "π (start)": model.startprob_.round(3),
-                "π∞ (long run)": stationary_distribution(model.transmat_).round(3),
-            }), hide_index=True, width="stretch")
-            mc = bundle["markov_check"]
-            st.metric("Log-likelihood gain of A vs. independent states",
-                      f"{mc['gain_per_obs']:+.4f} nats / connection")
-            st.markdown(viz.note(
-                "Each row of A is almost identical to π∞, and replacing A by independent draws from π∞ "
-                "changes the likelihood by ≈ 0. <b>This is an honest finding about NSL-KDD</b>: its records are "
-                "shuffled and have no timestamps, so consecutive rows are nearly independent and the HMM "
-                "behaves close to a Gaussian mixture. On time-ordered traffic (e.g. CIC-IDS2017 flows sorted by "
-                "time) the off-diagonal structure of A would carry real temporal information."),
-                unsafe_allow_html=True)
-    with t3:
-        st.markdown(r"Emission law of state $j$: $\;b_j(\mathbf o_t)=\mathcal N(\mathbf o_t;\boldsymbol\mu_j,"
-                    r"\operatorname{diag}(\boldsymbol\sigma_j^2))=\prod_{d}\frac{1}{\sqrt{2\pi\sigma_{jd}^2}}"
-                    r"e^{-(o_{td}-\mu_{jd})^2/2\sigma_{jd}^2}$")
-        feat = st.selectbox("Feature", names, index=names.index("src_bytes"))
-        sample = bundle["preprocessor"].transform(df.sample(min(3000, len(df)), random_state=0))
-        st.plotly_chart(viz.fig_emission_density(model, names, feat, sample), width="stretch", config=PLOT_CFG)
-        var = np.diagonal(model.covars_, axis1=1, axis2=2)
-        st.markdown("**Emission parameters (standardized units)**")
-        st.dataframe(pd.DataFrame({"state": [f"S{j}" for j in range(len(var))],
-                                   "μ": model.means_[:, names.index(feat)].round(3),
-                                   "σ²": var[:, names.index(feat)].round(3)}),
+        a.plotly_chart(viz.fig_feature_distribution(df, feat), width="stretch", config=PLOT_CFG)
+        b.dataframe(df[numeric_all].describe().T.round(3), width="stretch", height=340)
+
+if "split" in df and set(df["split"].astype(str).unique()) >= {"train", "test"}:
+    st.caption("Split officiel utilisé : **KDDTrain+ → entraînement**, **KDDTest+ → test** "
+               "(connexions jamais vues pendant l'entraînement).")
+else:
+    st.caption(f"Les **{train_frac:.0%}** premières lignes servent à l'entraînement, "
+               f"les **{1 - train_frac:.0%}** suivantes au test.")
+
+default_num, default_cat = default_columns(df)
+num_cols = st.multiselect("Colonnes numériques utilisées par le HMM", numeric_all, default=default_num)
+cat_cols = st.multiselect("Colonnes catégorielles (encodage one-hot)", categorical_all, default=default_cat)
+
+if st.button("🚀 Entraîner le HMM et analyser le trafic", type="primary", width="stretch"):
+    if not num_cols:
+        st.error("Choisissez au moins une colonne numérique.")
+        st.stop()
+    bar = st.progress(0.0, text="Entraînement du HMM (Baum-Welch)…")
+    try:
+        bundle, parts = fit_hmm_bundle(
+            df, num_cols, cat_cols, n_states=None if auto_k else n_states, candidates=range(2, 7),
+            seq_len=seq_len, train_frac=train_frac, normal_only=normal_only,
+            progress=lambda p, msg: bar.progress(p, text=msg))
+        bar.progress(1.0, text="Analyse du trafic (algorithmes Forward et Viterbi)…")
+        results = analyze_traffic(bundle, df.reset_index(drop=True))
+    except ValueError as exc:
+        st.error(str(exc))
+        st.stop()
+    results["partie"] = parts
+    st.session_state.update(bundle=bundle, results=results)
+    bar.empty()
+    st.success(f"Analyse terminée en {bundle['train_info']['seconds']} s. "
+               "Le modèle est sauvegardé dans models/trained_model.pkl.")
+
+if load_saved:
+    bundle = load_bundle()
+    missing = [col for col in bundle["preprocessor"].numeric_features if col not in df]
+    if missing:
+        st.error("Le modèle sauvegardé utilise des colonnes absentes de ces données : " + ", ".join(missing))
+    else:
+        results = analyze_traffic(bundle, df.reset_index(drop=True))
+        results["partie"] = split_parts(df, train_frac)
+        st.session_state.update(bundle=bundle, results=results)
+        st.success("Modèle sauvegardé chargé et appliqué aux données.")
+
+if "results" not in st.session_state:
+    st.info("Réglez les paramètres puis cliquez sur **Entraîner le HMM et analyser le trafic**.")
+    st.stop()
+
+bundle = st.session_state["bundle"]
+thresholds = thresholds_from_bundle(bundle, q_s, q_a)
+res = apply_thresholds(st.session_state["results"], thresholds)
+model = bundle["model"]
+
+if not bundle["normal_only"]:
+    st.warning("Le HMM a été entraîné sur tout le trafic d'entraînement (pas de labels ou option décochée) : "
+               "les seuils supposent que ce trafic est majoritairement normal.")
+
+# --------------------------------------------------------------------------- #
+# 2. Résultats
+# --------------------------------------------------------------------------- #
+st.header("2. Résultats de détection")
+counts = res["level"].value_counts().reindex(LEVELS, fill_value=0)
+n = len(res)
+cards = [("Connexions analysées", fmt(n), f"K = {bundle['n_states']} états cachés", viz.ACCENT, "")]
+cards += [(lvl if lvl != "Anomalie" else "Anomalies", fmt(counts[lvl]), f"{counts[lvl] / n:.1%} du trafic",
+           viz.STATUS_COLORS[lvl], viz.STATUS_ICONS[lvl]) for lvl in LEVELS]
+for col, args in zip(st.columns(4), cards):
+    col.markdown(viz.metric_card(*args), unsafe_allow_html=True)
+st.write("")
+a, b = st.columns([1, 1.5])
+a.plotly_chart(viz.fig_level_pie(res), width="stretch", config=PLOT_CFG)
+b.plotly_chart(viz.fig_anomaly_scatter(res, thresholds), width="stretch", config=PLOT_CFG)
+a, b = st.columns(2)
+a.plotly_chart(viz.fig_score_distribution(res, thresholds), width="stretch", config=PLOT_CFG)
+b.plotly_chart(viz.fig_traffic_evolution(res, max(50, min(1000, n // 50))), width="stretch", config=PLOT_CFG)
+st.markdown(viz.note(
+    f"<b>Comment la décision est prise.</b> Score d'anomalie = −log P(oₜ | o₁…oₜ₋₁, λ), calculé par l'algorithme "
+    f"Forward. Les seuils sont les quantiles <b>{q_s:.3f}</b> (suspect = {thresholds['suspect']:.2f}) et "
+    f"<b>{q_a:.3f}</b> (anomalie = {thresholds['anomaly']:.2f}) de ce score sur du trafic <i>normal</i> de "
+    f"validation : environ {1 - q_s:.1%} du trafic normal est donc signalé (taux de fausses alertes attendu)."),
+    unsafe_allow_html=True)
+
+# --------------------------------------------------------------------------- #
+# 3. Détails
+# --------------------------------------------------------------------------- #
+st.header("3. Détails des connexions analysées")
+f1, f2, f3 = st.columns([2, 1, 1])
+levels = f1.multiselect("Niveaux affichés", LEVELS, default=["Anomalie", "Suspect"])
+part_filter = f2.selectbox("Partie", ["Toutes", "test", "entraînement"])
+worst_first = f3.checkbox("Les plus anormales d'abord", value=True)
+view = res[res["level"].isin(levels)]
+if part_filter != "Toutes":
+    view = view[view["partie"] == part_filter]
+if worst_first:
+    view = view.sort_values("anomaly_score", ascending=False)
+first = ["position", "partie", "level", "anomaly_score", "hidden_state", "state_confidence", "label", "attack_category"]
+show = view.head(1000)
+show = show[[c for c in first if c in show] + [c for c in show if c not in first]]
+st.caption(f"{fmt(len(view))} connexions correspondent (1 000 premières affichées). "
+           "`hidden_state` = état estimé par le modèle ; `label` = vérité terrain du dataset.")
+st.dataframe(
+    show.style.map(lambda v: f"color: {viz.STATUS_COLORS.get(v, viz.TEXT)}; font-weight: 600", subset=["level"])
+    .format({"anomaly_score": "{:.2f}", "log_likelihood": "{:.2f}", "sequence_score": "{:.2f}",
+             "state_confidence": "{:.2f}"}),
+    width="stretch", height=360, hide_index=True)
+st.download_button("⬇️ Télécharger tous les résultats (CSV)", res.to_csv(index=False).encode("utf-8"),
+                   "resultats_detection_hmm.csv", "text/csv")
+with st.expander("Vue par séquence (log-vraisemblance moyenne de chaque séquence)"):
+    st.dataframe(sequence_table(res).sort_values("loglik_moyenne").round(3), width="stretch",
+                 hide_index=True, height=300)
+
+# --------------------------------------------------------------------------- #
+# 4. Modèle HMM
+# --------------------------------------------------------------------------- #
+st.header("4. Modèle HMM")
+info = bundle["train_info"]
+c = st.columns(4)
+c[0].metric("États cachés K", bundle["n_states"])
+c[1].metric("Dimension des observations", len(bundle["feature_names"]))
+c[2].metric("Connexions d'entraînement", fmt(info["train_connections"]))
+c[3].metric("Itérations EM", f"{info['iterations']} ({'convergé' if info['converged'] else 'non convergé'})")
+
+t1, t2, t3, t4, t5 = st.tabs(["États cachés", "Probabilités de transition", "Probabilités d'émission",
+                              "Chemin de Viterbi", "Choix de K et vérification"])
+with t1:
+    st.markdown(viz.note("Les états cachés sont <b>appris sans labels</b> : ce sont des régimes de trafic, "
+                         "<b>pas</b> les classes Normal / DoS / Probe… Leur description vient de leurs vecteurs "
+                         "moyens (+ = au-dessus de la moyenne, − = en dessous)."), unsafe_allow_html=True)
+    st.dataframe(bundle["state_table"], width="stretch", hide_index=True, column_config={
+        "part_long_terme": st.column_config.ProgressColumn("part à long terme π∞", format="%.3f",
+                                                           min_value=0, max_value=1),
+        "auto_transition": st.column_config.NumberColumn("aⱼⱼ", format="%.3f"),
+        "duree_moyenne": st.column_config.NumberColumn("durée moyenne 1/(1−aⱼⱼ)", format="%.2f"),
+    })
+    st.plotly_chart(viz.fig_emission_means(model, bundle["feature_names"]), width="stretch", config=PLOT_CFG)
+with t2:
+    a, b = st.columns([1.3, 1])
+    a.plotly_chart(viz.fig_transition_matrix(model.transmat_), width="stretch", config=PLOT_CFG)
+    with b:
+        st.markdown("**Distribution initiale π et distribution stationnaire π∞** (π∞A = π∞)")
+        st.dataframe(pd.DataFrame({"état": [f"S{j}" for j in range(bundle["n_states"])],
+                                   "π (départ)": model.startprob_.round(3),
+                                   "π∞ (long terme)": stationary_distribution(model.transmat_).round(3)}),
                      hide_index=True, width="stretch")
-    with t4:
+        gain = bundle["markov_check"]["gain_per_obs"]
+        st.metric("Gain de la matrice A vs états indépendants", f"{gain:+.4f} nats / connexion")
+        st.caption("Proche de 0 : les connexions consécutives sont presque indépendantes. C'est le cas de "
+                   "NSL-KDD, dont les lignes sont mélangées et sans horodatage. Avec un trafic trié dans le "
+                   "temps, A capterait la dynamique temporelle.")
+with t3:
+    st.markdown(r"Loi d'émission de l'état $j$ : $\;b_j(\mathbf o_t)=\mathcal N(\mathbf o_t;\boldsymbol\mu_j,"
+                r"\operatorname{diag}(\boldsymbol\sigma_j^2))$")
+    names = bundle["feature_names"]
+    feat = st.selectbox("Variable", names)
+    sample = bundle["preprocessor"].transform(df.sample(min(3000, len(df)), random_state=0))
+    st.plotly_chart(viz.fig_emission_density(model, names, feat, sample), width="stretch", config=PLOT_CFG)
+with t4:
+    start = st.slider("Début de la fenêtre (connexion)", 0, max(0, n - 300), 0, step=100)
+    st.plotly_chart(viz.fig_state_path(res, start, 300), width="stretch", config=PLOT_CFG)
+with t5:
+    if len(bundle["bic_table"]) > 1:
         a, b = st.columns([1.2, 1])
         a.plotly_chart(viz.fig_bic(bundle["bic_table"], bundle["n_states"]), width="stretch", config=PLOT_CFG)
         b.dataframe(bundle["bic_table"].round(3), hide_index=True, width="stretch")
-        b.caption("BIC = −2 log P(O|λ) + p log N. With ~54 000 training observations the penalty is weak, "
-                  "so BIC keeps improving with K; the gains shrink after K ≈ 7.")
-    with t5:
-        v = bundle["verification"]
-        st.markdown("The project re-implements the **Forward** and **Viterbi** recursions in NumPy "
-                    "(`models/hmm_model.py`) and checks them against hmmlearn on the validation data:")
-        c = st.columns(3)
-        c[0].metric("log P(O|λ) – our Forward", f"{v['forward_loglik_ours']:,.2f}")
-        c[1].metric("log P(O|λ) – hmmlearn", f"{v['forward_loglik_hmmlearn']:,.2f}")
-        c[2].metric("Viterbi paths identical", f"{v['viterbi_agreement']:.2%}")
+    else:
+        st.caption("K fixé manuellement. Cochez « Choisir K automatiquement (BIC) » pour comparer plusieurs K.")
+    v = bundle["verification"]
+    st.markdown("Nos implémentations NumPy de **Forward** et **Viterbi** (`models/hmm_model.py`) "
+                "comparées à hmmlearn sur les données de validation :")
+    c = st.columns(3)
+    c[0].metric("log P(O|λ) — notre Forward", f"{v['forward_loglik_ours']:,.2f}")
+    c[1].metric("log P(O|λ) — hmmlearn", f"{v['forward_loglik_hmmlearn']:,.2f}")
+    c[2].metric("Chemins de Viterbi identiques", f"{v['viterbi_agreement']:.2%}")
 
-
-def page_detection():
-    st.markdown(viz.hero("🚨 Anomaly detection",
-                         "Score = log P(oₜ | o₁…oₜ₋₁, λ) from the Forward algorithm; "
-                         "state = Viterbi path."), unsafe_allow_html=True)
-    if need_model():
-        return
-    c = st.columns(4)
-    c[0].metric(f"τ suspicious ({s_pct:.1f}th pct)", f"{thresholds['suspicious']:.2f}")
-    c[1].metric(f"τ anomalous ({a_pct:.1f}th pct)", f"{thresholds['anomalous']:.2f}")
-    c[2].metric("τ sequence (avg log-lik)", f"{thresholds['sequence']:.2f}")
-    c[3].metric("Unusual sequences", f"{results.groupby('sequence_id')['unusual_sequence'].first().sum():,}"
-                f" / {results['sequence_id'].nunique():,}")
-    st.markdown(viz.note(
-        f"<b>Why these thresholds?</b> They are percentiles of the score on held-out <i>normal</i> connections. "
-        f"Expected false-positive rate ≈ {s_pct:.1f}% (flagged) and ≈ {a_pct:.1f}% (anomalous) on normal traffic. "
-        "Move the sidebar sliders to trade recall for false alarms. A <i>sequence</i> (100 consecutive "
-        "connections) is unusual when its average log-likelihood is below the 5th percentile of normal "
-        "sequences — in KDDTest+ almost every sequence mixes in many attacks, so most are flagged."),
-        unsafe_allow_html=True)
-
-    st.plotly_chart(viz.fig_score_distribution(results, thresholds), width="stretch", config=PLOT_CFG)
-    n = len(results)
-    win = st.slider("Window to inspect (start position)", 0, max(0, n - 300), 0, step=100)
-    a, b = st.columns(2)
-    a.plotly_chart(viz.fig_score_timeline(results, thresholds, win, 300), width="stretch", config=PLOT_CFG)
-    b.plotly_chart(viz.fig_state_path(results, win, 300), width="stretch", config=PLOT_CFG)
-
-    st.subheader("Detection results")
-    f1, f2 = st.columns([2, 1])
-    levels = f1.multiselect("Show levels", LEVELS, default=["Anomalous", "Suspicious"])
-    sort_low = f2.checkbox("Most improbable first", value=True)
-    view = results[results["level"].isin(levels)]
-    if sort_low:
-        view = view.sort_values("score")
-    st.caption(f"{fmt(len(view))} connections match – showing the first 1 000. "
-               "`hidden_state` is the model's estimate; `label` is the dataset's ground truth.")
-    first = ["position", "level", "score", "hidden_state", "state_confidence", "label", "attack_category"]
-    show = view.head(1000)
-    show = show[[c for c in first if c in show] + [c for c in show if c not in first]]
-    st.dataframe(
-        show.style.map(lambda v: f"color: {viz.STATUS_COLORS.get(v, viz.TEXT)}; font-weight: 600",
-                       subset=["level"]).format({"score": "{:.2f}", "sequence_score": "{:.2f}",
-                                                 "state_confidence": "{:.2f}"}),
-        width="stretch", height=380, hide_index=True)
-    st.download_button("⬇️ Download all results (CSV)", results.to_csv(index=False).encode(),
-                       "hmm_detection_results.csv", "text/csv")
-    with st.expander("Sequence-level view (average log-likelihood per sequence)"):
-        seq = sequence_table(results)
-        st.dataframe(seq.sort_values("avg_loglik").round(3), width="stretch", hide_index=True, height=320)
-
-
-def page_evaluation():
-    st.markdown(viz.hero("📈 Model evaluation",
-                         "HMM decisions compared with the dataset labels (ground truth)."),
-                unsafe_allow_html=True)
-    if need_model():
-        return
-    m = evaluate(results)
-    if m is None:
-        st.info("This dataset has no `label` column, so the model cannot be evaluated on it.")
-        return
+# --------------------------------------------------------------------------- #
+# 5. Évaluation
+# --------------------------------------------------------------------------- #
+st.header("5. Évaluation du modèle")
+test_res = res[res["partie"] == TEST]
+m = evaluate(test_res)
+if m is None:
+    st.info("Pas de colonne de labels (ou pas de partie test) : l'évaluation est impossible sur ces données.")
+else:
+    st.caption(f"Calculée sur la **partie test uniquement** ({fmt(m['n'])} connexions jamais utilisées pour "
+               "l'entraînement). Les labels du dataset servent de vérité terrain.")
     c = st.columns(5)
-    for col, (name, key) in zip(c, [("Accuracy", "accuracy"), ("Precision", "precision"),
-                                    ("Recall", "recall"), ("F1-score", "f1"), ("ROC-AUC", "roc_auc")]):
-        col.markdown(viz.metric_card(name, f"{m[key]:.3f}", "attack = Suspicious ∪ Anomalous"
-                                     if key != "roc_auc" else "threshold-free, uses −score"),
-                     unsafe_allow_html=True)
+    for col, (name, key) in zip(c, [("Accuracy", "accuracy"), ("Précision", "precision"), ("Rappel", "recall"),
+                                    ("F1-score", "f1"), ("ROC-AUC", "roc_auc")]):
+        col.markdown(viz.metric_card(name, f"{m[key]:.3f}"), unsafe_allow_html=True)
     st.write("")
     a, b = st.columns(2)
     a.plotly_chart(viz.fig_confusion(m["confusion_matrix"]), width="stretch", config=PLOT_CFG)
     b.plotly_chart(viz.fig_detection_by_category(m["by_category"]), width="stretch", config=PLOT_CFG)
-    a, b = st.columns([1, 1.3])
-    with a:
-        st.markdown("**Three-level decision vs. ground truth**")
-        st.dataframe(m["level_vs_truth"], width="stretch")
-        st.markdown(f"Using only **Anomalous** as the attack decision: precision "
-                    f"**{m['strict_precision']:.3f}**, recall **{m['strict_recall']:.3f}**.")
-    b.plotly_chart(viz.fig_state_vs_label(results), width="stretch", config=PLOT_CFG)
+    a, b = st.columns(2)
+    a.plotly_chart(viz.fig_levels_by_category(test_res), width="stretch", config=PLOT_CFG)
+    b.plotly_chart(viz.fig_state_vs_label(test_res), width="stretch", config=PLOT_CFG)
     st.markdown(viz.note(
-        "<b>Reading the results.</b> The model only learned what normal traffic looks like. Attacks that "
-        "produce very different traffic statistics (DoS floods, Probe scans) are improbable under it and are "
-        "detected well. R2L and U2R attacks are single, normal-looking connections (a login, a file transfer); "
-        "with these features they are hard to distinguish from normal traffic, so their recall is low. "
-        "Metrics depend on the dataset chosen in the sidebar; with KDDTest+ none of these connections were seen "
-        "during training."), unsafe_allow_html=True)
+        f"Taux de fausses alertes sur le trafic normal : <b>{m['false_positive_rate']:.1%}</b> "
+        f"(objectif fixé par le seuil : ≈ {1 - q_s:.1%}). En ne gardant que « Anomalie » comme attaque : "
+        f"précision <b>{m['strict_precision']:.3f}</b>, rappel <b>{m['strict_recall']:.3f}</b>. "
+        "Les attaques qui changent fortement les statistiques du trafic (DoS, Probe) sont bien détectées. "
+        "Les attaques R2L / U2R ressemblent à des connexions normales et sont plus difficiles à repérer."),
+        unsafe_allow_html=True)
 
-
-def page_theory():
-    st.markdown(viz.hero("📘 Mathematical foundation",
-                         "Hidden Markov Models and how they are used for anomaly detection."),
-                unsafe_allow_html=True)
+# --------------------------------------------------------------------------- #
+# Théorie
+# --------------------------------------------------------------------------- #
+with st.expander("📘 Explication mathématique du HMM"):
     st.markdown(r"""
-### 1. The model
-An HMM describes two coupled random processes:
+**1. Le modèle.** Une suite d'états cachés $q_1,\dots,q_T\in\{1..K\}$ (chaîne de Markov) produit les
+observations $\mathbf o_1,\dots,\mathbf o_T$ (une connexion = un vecteur). Le modèle est $\lambda=(\pi,A,B)$ :
 
-* a **hidden state** sequence $Q=(q_1,\dots,q_T)$, $q_t\in\{1,\dots,K\}$ — a first-order Markov chain;
-* an **observation** sequence $O=(\mathbf o_1,\dots,\mathbf o_T)$, here $\mathbf o_t\in\mathbb R^{24}$ =
-  the preprocessed features of connection $t$.
+* $\pi_i=P(q_1=i)$ : distribution initiale ;
+* $a_{ij}=P(q_{t+1}=j\mid q_t=i)$ : matrice de transition, $\sum_j a_{ij}=1$ ;
+* $b_j(\mathbf o)=\mathcal N(\mathbf o;\boldsymbol\mu_j,\operatorname{diag}\boldsymbol\sigma_j^2)$ : densité d'émission gaussienne.
 
-It is fully specified by $\lambda=(\pi,A,B)$:
+$$P(O,Q\mid\lambda)=\pi_{q_1}b_{q_1}(\mathbf o_1)\prod_{t=2}^{T}a_{q_{t-1}q_t}\,b_{q_t}(\mathbf o_t)$$
 
-| Symbol | Definition | In this project |
-|---|---|---|
-| $\pi_i$ | $P(q_1=i)$ | initial state distribution |
-| $a_{ij}$ | $P(q_{t+1}=j\mid q_t=i)$, $\sum_j a_{ij}=1$ | transition matrix ($K\times K$) |
-| $b_j(\mathbf o)$ | $p(\mathbf o_t=\mathbf o\mid q_t=j)$ | Gaussian $\mathcal N(\boldsymbol\mu_j,\operatorname{diag}\boldsymbol\sigma_j^2)$ |
+**2. Algorithme Forward (évaluation).**
+$\alpha_1(j)=\pi_jb_j(\mathbf o_1)$, $\;\alpha_t(j)=\big[\sum_i\alpha_{t-1}(i)a_{ij}\big]b_j(\mathbf o_t)$,
+$\;P(O\mid\lambda)=\sum_j\alpha_T(j)$, soit un coût $O(K^2T)$ au lieu de $O(K^T)$.
+Avec normalisation, $c_t=P(\mathbf o_t\mid\mathbf o_{1:t-1},\lambda)$ et $\log P(O\mid\lambda)=\sum_t\log c_t$.
+**Score d'anomalie** $=-\log c_t$.
 
-Two assumptions: **Markov** $P(q_t\mid q_{1:t-1})=P(q_t\mid q_{t-1})$ and **output independence**
-$p(\mathbf o_t\mid q_{1:T},\mathbf o_{\neq t})=p(\mathbf o_t\mid q_t)$. Hence
+**3. Algorithme de Viterbi (décodage).**
+$\delta_t(j)=\max_i[\delta_{t-1}(i)+\log a_{ij}]+\log b_j(\mathbf o_t)$, puis retour arrière : on obtient le
+chemin d'états le plus probable $Q^*=\arg\max_Q P(Q\mid O,\lambda)$ (colonne `hidden_state`).
+Forward **somme** sur tous les chemins ; Viterbi **maximise**.
 
-$$P(O,Q\mid\lambda)=\pi_{q_1}b_{q_1}(\mathbf o_1)\prod_{t=2}^{T}a_{q_{t-1}q_t}\,b_{q_t}(\mathbf o_t).$$
+**4. Apprentissage : Baum-Welch (EM).**
+$\gamma_t(i)=\frac{\alpha_t(i)\beta_t(i)}{P(O|\lambda)}$, $\;\xi_t(i,j)=\frac{\alpha_t(i)a_{ij}b_j(\mathbf o_{t+1})\beta_{t+1}(j)}{P(O|\lambda)}$,
+$\;\hat a_{ij}=\frac{\sum_t\xi_t(i,j)}{\sum_t\gamma_t(i)}$, $\;\hat{\boldsymbol\mu}_j=\frac{\sum_t\gamma_t(j)\mathbf o_t}{\sum_t\gamma_t(j)}$,
+variances avec un plancher de 0,1 (évite les densités dégénérées sur les variables binaires).
 
-### 2. Evaluation — Forward algorithm
-$P(O\mid\lambda)=\sum_Q P(O,Q\mid\lambda)$ has $K^T$ terms; the Forward recursion computes it in $O(K^2T)$:
+**5. Choix de K : BIC** $=-2\log P(O\mid\hat\lambda)+p\log N$, avec $p=(K-1)+K(K-1)+2KD$.
 
-$$\alpha_1(j)=\pi_j b_j(\mathbf o_1),\qquad
-\alpha_t(j)=\Big[\sum_{i=1}^{K}\alpha_{t-1}(i)\,a_{ij}\Big]b_j(\mathbf o_t),\qquad
-P(O\mid\lambda)=\sum_j\alpha_T(j).$$
+**6. Détection.** Le HMM est entraîné sur du trafic **normal**. Les seuils sont des quantiles du score sur du
+trafic normal de validation : score > $\tau_{0,99}$ → **Anomalie**, score > $\tau_{0,95}$ → **Suspect**,
+sinon **Normal**.
 
-To avoid numerical underflow, $\alpha_t$ is normalised at every step. The normalising constant is
-
-$$c_t=\sum_j\alpha_t(j)\big/\textstyle\sum_j\alpha_{t-1}(j)=P(\mathbf o_t\mid\mathbf o_1,\dots,\mathbf o_{t-1},\lambda),
-\qquad \log P(O\mid\lambda)=\sum_t\log c_t .$$
-
-$\log c_t$ is exactly the **anomaly score** of connection $t$ (`forward_log` in `models/hmm_model.py`).
-The normalised $\hat\alpha_t(j)=P(q_t=j\mid\mathbf o_{1:t})$ gives the filtered state probability shown as
-`state_confidence`.
-
-### 3. Decoding — Viterbi algorithm
-The most probable state path $Q^*=\arg\max_Q P(Q\mid O,\lambda)$ is found by dynamic programming:
-
-$$\delta_1(j)=\log\pi_j+\log b_j(\mathbf o_1),\quad
-\delta_t(j)=\max_i\big[\delta_{t-1}(i)+\log a_{ij}\big]+\log b_j(\mathbf o_t),\quad
-\psi_t(j)=\arg\max_i[\cdot],$$
-
-then backtracking $q_T^*=\arg\max_j\delta_T(j)$, $q_{t-1}^*=\psi_t(q_t^*)$. This gives the `hidden_state`
-column. Forward **sums** over paths (probability of the data); Viterbi **maximises** (best explanation).
-
-### 4. Learning — Baum-Welch (EM)
-With the backward variable $\beta_t(i)=\sum_j a_{ij}b_j(\mathbf o_{t+1})\beta_{t+1}(j)$:
-
-$$\gamma_t(i)=\frac{\alpha_t(i)\beta_t(i)}{P(O\mid\lambda)},\qquad
-\xi_t(i,j)=\frac{\alpha_t(i)a_{ij}b_j(\mathbf o_{t+1})\beta_{t+1}(j)}{P(O\mid\lambda)}$$
-
-$$\hat a_{ij}=\frac{\sum_t\xi_t(i,j)}{\sum_t\gamma_t(i)},\qquad
-\hat{\boldsymbol\mu}_j=\frac{\sum_t\gamma_t(j)\mathbf o_t}{\sum_t\gamma_t(j)},\qquad
-\hat\sigma^2_{jd}=\max\Big(\frac{\sum_t\gamma_t(j)(o_{td}-\hat\mu_{jd})^2}{\sum_t\gamma_t(j)},\,0.1\Big).$$
-
-Each iteration cannot decrease $P(O\mid\lambda)$. The variance floor 0.1 prevents degenerate spikes on
-binary features (regularised M-step). hmmlearn's `GaussianHMM.fit` performs these steps.
-
-### 5. Choosing K — BIC
-$\mathrm{BIC}=-2\log P(O\mid\hat\lambda)+p\log N$, with $p=(K-1)+K(K-1)+2KD$ free parameters.
-
-### 6. From probabilities to anomalies
-1. Train $\lambda$ on **normal** traffic only → $\lambda$ is a probability model of normal behaviour.
-2. For a new connection compute $s_t=\log P(\mathbf o_t\mid\mathbf o_{1:t-1},\lambda)$.
-3. Calibrate on held-out normal data: $\tau_s=$ 5th percentile, $\tau_a=$ 1st percentile of $s_t$.
-4. Decide: $s_t<\tau_a\Rightarrow$ **Anomalous**, $\tau_a\le s_t<\tau_s\Rightarrow$ **Suspicious**, else **Normal**.
-   This bounds the false-positive rate on normal traffic at ≈ 5 % (flagged) and ≈ 1 % (anomalous).
-5. Sequence level: a sequence is unusual when $\frac1T\log P(O\mid\lambda)$ is below the 5th percentile of
-   normal validation sequences.
-
-### 7. Hidden states ≠ labels
-States are estimated **without labels**: they are statistical regimes (e.g. "UDP, many same-service connections").
-Dataset labels (normal / DoS / Probe / R2L / U2R) are used only (a) to select normal traffic for training and
-(b) to evaluate. The *Evaluation* page cross-tabulates states against labels to show this.
+**7. États cachés ≠ labels.** Les états sont estimés sans labels. Les labels du dataset servent uniquement
+à choisir le trafic normal d'entraînement et à évaluer.
 """)
-
-
-PAGES = {"🏠 Dashboard": page_dashboard, "📂 Dataset": page_dataset, "🧠 HMM Model": page_model,
-         "🚨 Anomaly Detection": page_detection, "📈 Evaluation": page_evaluation, "📘 Theory": page_theory}
-PAGES[page]()
