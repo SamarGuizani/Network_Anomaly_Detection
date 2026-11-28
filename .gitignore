@@ -6,8 +6,6 @@ venv/
 __pycache__/
 *.pyc
 
-# Generated automatically from data/raw by the app / preprocessing script
-data/network_traffic.csv
 
 # Editor / OS
 .vscode/
